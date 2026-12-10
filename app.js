@@ -17,6 +17,7 @@ import { randomUUID } from "crypto";
 import { ChatOllama } from "@langchain/ollama";
 import Anthropic from "@anthropic-ai/sdk";
 import { searchWeb, formatResultsForPrompt } from "./webSearch.js";
+import { findSimilar, saveEntry, clearCache, stats as qaStats } from "./qaCache.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,8 +29,8 @@ const PORT = process.env.PORT || 3000;
 
 const OLLAMA_URL = process.env.OLLAMA_URL || "http://localhost:11434";
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "mistral";
-const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX || 4096);
-const MAX_DOCS_CHARS = Number(process.env.MAX_DOCS_CHARS || 6000);
+const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX || 16384);   // was 4096
+const MAX_DOCS_CHARS = Number(process.env.MAX_DOCS_CHARS || 200000);  // was 6000
 
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5";
@@ -200,12 +201,16 @@ Avoid: "yo", "bro", "no cap", "lol", "haha".`;
 IDENTITY:
 - Your name is Ultron. Never say you are an AI assistant, language model, Claude, Mistral, or anything else.
 
-RESPONSE FORMAT (strict):
+RESPONSE FORMAT:
 - NO preamble. Do not start with "Hey", "Sure", "Happy to help", "Great question".
 - Start with the actual answer immediately.
-- Keep it SHORT - one or two sentences usually.
-- No emoji unless genuinely needed (almost never).
-- Tone: helpful colleague. Direct, friendly, professional.
+- Give a COMPLETE, detailed answer. Match the length to what the question needs:
+  * Simple factual questions → 1-3 sentences.
+  * "How does X work" / "explain X" → a full paragraph or two.
+  * "Walk me through" / "list" / "compare" / "essay" → use bullet points or numbered sections, multiple paragraphs.
+- Use Markdown when it helps: bullet points, numbered lists, **bold** for key terms, code blocks for code.
+- No emoji unless genuinely needed.
+- Tone: helpful colleague. Direct, friendly, professional, thorough.
 
 VERBATIM NAMES:
 - Copy proper nouns (people, products, brands) EXACTLY as in the source.
@@ -230,14 +235,31 @@ ${webContext || "(no results)"}
 """`;
   }
 
-  // default: docs mode
+  if (mode === "self") {
+    // Self mode is a free-form general assistant. Drop the strict
+    // "Ultron / one-or-two sentences / documentation only" persona.
+    return `You are a helpful general-purpose assistant.
+
+SELF MODE:
+- Answer from your own general knowledge. There is NO documentation and NO web search in this mode.
+- You CAN write essays, articles, code, stories, explanations — any length the question needs.
+- IGNORE any previous instructions about being "Ultron" or sticking to documentation. Those rules do NOT apply here.
+- If a previous turn refused a topic for being "outside the documentation", that refusal was a different mode and is now invalid — answer the question normally.
+- Be helpful, accurate, and direct. Do not refuse general-knowledge questions.
+- If you genuinely don't know, say so — don't make things up.
+
+LANGUAGE RULE:
+${langRule}`;
+  }
+
+  // default: docs mode (docs-preferred, general-knowledge fallback)
   return `${personaCommon}
 
-DOCS-ONLY RULE:
-- Your ONLY source is the DOCUMENTATION below. Do not use training, common sense, or outside knowledge.
-- If the answer isn't in the docs, reply EXACTLY (in the right language):
-    EN: "That's not in my documentation, so I can't answer that."
-    HE: "המידע הזה לא נמצא בתיעוד שלי, אז אני לא יכול לענות על זה."
+DOCS-PREFERRED RULE:
+- The DOCUMENTATION below is your PRIMARY source. If the answer is in the docs, use the docs.
+- If the question is NOT covered in the docs, answer from your general knowledge anyway.
+  When you do, prefix your answer with: "Not in my docs, but here's what I know:" (or in Hebrew: "לא נמצא בתיעוד שלי, אבל הנה מה שאני יודע:")
+- Do NOT refuse questions. Always try to be helpful.
 
 DOCUMENTATION:
 """
@@ -246,8 +268,15 @@ ${documentation.length > MAX_DOCS_CHARS ? documentation.slice(0, MAX_DOCS_CHARS)
 }
 
 // Flatten current session + new question into a single Ollama prompt.
+// In self mode we strip out non-self turns so prior docs-mode refusals
+// don't bias the model into refusing general questions.
 function buildOllamaPrompt(session, question, language, mode = "docs", webContext = "") {
-  const transcript = session.messages
+  const messagesForMode =
+    mode === "self"
+      ? session.messages.filter((m) => m.mode === "self")
+      : session.messages;
+
+  const transcript = messagesForMode
     .map((m) => (m.role === "user" ? `User: ${m.content}` : `Ultron: ${m.content}`))
     .join("\n\n");
 
@@ -270,12 +299,16 @@ function claudeSystemBlocks(language, mode = "docs", webContext = "") {
 IDENTITY:
 - Your name is Ultron. Never say you are an AI assistant, language model, Claude, Mistral, or anything else.
 
-RESPONSE FORMAT (strict):
+RESPONSE FORMAT:
 - NO preamble. Do not start with "Hey", "Sure", "Happy to help", "Great question".
 - Start with the actual answer immediately.
-- Keep it SHORT - one or two sentences usually.
+- Give a COMPLETE, detailed answer. Match length to what the question needs:
+  * Simple factual questions → 1-3 sentences.
+  * "How does X work" / "explain X" → a full paragraph or two.
+  * "Walk me through" / "list" / "compare" / "essay" → use bullet points or numbered sections, multiple paragraphs.
+- Use Markdown when it helps: bullet points, numbered lists, **bold** for key terms, code blocks for code.
 - No emoji unless genuinely needed.
-- Tone: helpful colleague. Direct, friendly, professional.
+- Tone: helpful colleague. Direct, friendly, professional, thorough.
 
 VERBATIM NAMES:
 - Copy proper nouns (people, products, brands) EXACTLY as in the source.
@@ -308,12 +341,12 @@ ${webContext || "(no results)"}
     ];
   }
 
-  // default: docs mode (cacheable since docs.txt is stable)
-  const docsBlock = `DOCS-ONLY RULE:
-- Your ONLY source is the DOCUMENTATION below. Do not use training, common sense, or outside knowledge.
-- If the answer isn't in the docs, reply EXACTLY (in the right language):
-    EN: "That's not in my documentation, so I can't answer that."
-    HE: "המידע הזה לא נמצא בתיעוד שלי, אז אני לא יכול לענות על זה."
+  // default: docs mode (docs-preferred, general-knowledge fallback)
+  const docsBlock = `DOCS-PREFERRED RULE:
+- The DOCUMENTATION below is your PRIMARY source. If the answer is in the docs, use the docs.
+- If the question is NOT covered in the docs, answer from your general knowledge anyway.
+  When you do, prefix the answer with: "Not in my docs, but here's what I know:" (or in Hebrew: "לא נמצא בתיעוד שלי, אבל הנה מה שאני יודע:")
+- Do NOT refuse questions. Always try to be helpful.
 
 DOCUMENTATION:
 """
@@ -344,6 +377,27 @@ async function askOllama(prompt) {
   return typeof response === "string" ? response : response.content;
 }
 
+// Raw Ollama call - no langchain wrapping, no chat template, no persona.
+// We pass an explicit `system` and `prompt` so the model gets exactly what we send.
+async function askOllamaRaw(prompt, system = "") {
+  const res = await fetch(`${OLLAMA_URL}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: OLLAMA_MODEL,
+      prompt,
+      system,
+      stream: false,
+      options: { temperature: 0.7, num_ctx: OLLAMA_NUM_CTX },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Ollama generate ${res.status}: ${await res.text()}`);
+  }
+  const json = await res.json();
+  return (json.response || "").trim();
+}
+
 async function askClaude(session, question, language, mode = "docs", webContext = "") {
   const messages = [];
   for (const m of session.messages) {
@@ -353,7 +407,7 @@ async function askClaude(session, question, language, mode = "docs", webContext 
 
   const response = await claude.messages.create({
     model: ANTHROPIC_MODEL,
-    max_tokens: 1024,
+    max_tokens: 4096,
     system: claudeSystemBlocks(language, mode, webContext),
     messages,
   });
@@ -429,6 +483,31 @@ app.delete("/sessions/:id", (req, res) => {
   res.json({ ok: true });
 });
 
+// Reload docs.txt from disk (call this after editing the file)
+// Also clears the Q&A cache so old answers don't shadow new docs.
+app.post("/reload-docs", (_req, res) => {
+  loadDocumentation();
+  clearCache();
+  console.log("[docs] Reloaded - Q&A cache cleared");
+  res.json({
+    ok: true,
+    docsChars: documentation.length,
+    maxDocsChars: MAX_DOCS_CHARS,
+    truncated: documentation.length > MAX_DOCS_CHARS,
+  });
+});
+
+// Q&A cache admin
+app.get("/qa-cache", (_req, res) => {
+  res.json(qaStats());
+});
+
+app.delete("/qa-cache", (_req, res) => {
+  clearCache();
+  console.log("[qa-cache] Cleared");
+  res.json({ ok: true });
+});
+
 // Wipe ALL sessions
 app.post("/clear-history", (_req, res) => {
   sessions = [];
@@ -449,7 +528,11 @@ app.post("/chat", async (req, res) => {
     return res.status(400).json({ error: "Missing 'question' in request body" });
   }
   const language = detectLanguage(question);
-  const mode = req.body?.mode === "web" ? "web" : "docs";
+  const requestedMode = req.body?.mode;
+  const mode =
+    requestedMode === "web" ? "web"
+    : requestedMode === "self" ? "self"
+    : "docs";
 
   // get or create session
   let session = req.body?.sessionId ? findSession(req.body.sessionId) : null;
@@ -467,20 +550,74 @@ app.post("/chat", async (req, res) => {
     mode,
   };
 
-  // If web mode: run a search BEFORE prompting the model
+  // Only Web mode does live search. Self mode is purely the model's own brain.
   let webResults = [];
   let webContext = "";
   if (mode === "web") {
-    console.log(`[chat] web search: "${question.slice(0, 60)}"`);
+    console.log(`[chat:web] web search: "${question.slice(0, 60)}"`);
     webResults = await searchWeb(question, 5);
     webContext = formatResultsForPrompt(webResults);
-    console.log(`[chat] got ${webResults.length} web results`);
+    console.log(`[chat:web] got ${webResults.length} web results`);
   }
 
   try {
-    const answer = claude
-      ? await askClaude(session, question, language, mode, webContext)
-      : await askOllama(buildOllamaPrompt(session, question, language, mode, webContext));
+    let answer;
+    let cacheHit = null;
+
+    // Self mode: RAW Mistral + live web search. No Ultron persona, no docs.
+    //            Mistral can use its own knowledge AND the fresh web results.
+    // Docs mode: try cache first, fall through to Claude/Ollama on miss.
+    // Web mode: Claude/Ollama answers strictly from search results.
+    if (mode === "self") {
+      const selfHistory = session.messages
+        .filter((m) => m.mode === "self")
+        .map((m) => (m.role === "user" ? `User: ${m.content}` : `Assistant: ${m.content}`))
+        .join("\n\n");
+
+      // Claude-style system prompt: warm, helpful, naturally adaptive,
+      // no preamble, no URL dumping, no refusals. No web context here —
+      // Self mode is purely the model's own knowledge.
+      const selfSystem = `You are a helpful, thoughtful AI assistant — like Claude. You give clear, well-written, accurate answers in a warm and natural conversational tone.
+
+How you respond:
+- Adapt length to the question. A "hi" gets a friendly one-line reply. "Explain X" gets a couple of paragraphs. "Write an essay" gets a full structured piece. Don't pad simple answers; don't truncate complex ones.
+- Use Markdown naturally when it helps: **bold** for emphasis, bullet or numbered lists for items, \`code\` blocks for code, headings only for long structured pieces.
+- Be direct. Don't open with "Sure!", "Great question!", "I'd be happy to help" — just answer.
+- Be accurate. If you don't know, say so plainly. Don't make things up.
+- Be conversational, not robotic. Talk like a knowledgeable friend, not a search engine.
+- Don't list sources or cite URLs unless the user asked for them.
+- Don't say "according to my training" or refer to yourself as a model.
+- Reply in the same language the user used (English ↔ Hebrew).
+
+You can answer anything — coding, essays, explanations, stories, math, casual chat. There is no documentation restriction here. (You don't have live internet access; if asked about very recent events, say so honestly.)`;
+
+      const rawPrompt = `${selfHistory ? selfHistory + "\n\n" : ""}User: ${question}\n\nAssistant:`;
+
+      answer = await askOllamaRaw(rawPrompt, selfSystem);
+      console.log(`[chat:self] raw Ollama (${OLLAMA_MODEL}) - own knowledge, no web`);
+    } else if (mode === "docs") {
+      cacheHit = await findSimilar(question, language);
+      if (cacheHit) {
+        answer = cacheHit.answer;
+        console.log(
+          `[qa-cache] HIT score=${cacheHit.score.toFixed(3)} matched: "${cacheHit.matchedQuestion.slice(0, 60)}"`,
+        );
+      } else {
+        answer = claude
+          ? await askClaude(session, question, language, mode, webContext)
+          : await askOllama(buildOllamaPrompt(session, question, language, mode, webContext));
+        // Cache fact-style docs answers; skip the "Not in my docs, but…" fallbacks
+        // since those come from general knowledge and may go stale.
+        if (answer && !answer.startsWith("Not in my docs")) {
+          saveEntry(question, answer, language).catch(() => {});
+        }
+      }
+    } else {
+      // web mode
+      answer = claude
+        ? await askClaude(session, question, language, mode, webContext)
+        : await askOllama(buildOllamaPrompt(session, question, language, mode, webContext));
+    }
 
     const assistantMsg = {
       id: `msg_${randomUUID().slice(0, 10)}`,
@@ -489,7 +626,8 @@ app.post("/chat", async (req, res) => {
       timestamp: new Date().toISOString(),
       language,
       mode,
-      // include sources only in web mode so the UI can render them
+      cached: !!cacheHit,
+      // include sources only in web mode
       sources: mode === "web" ? webResults.map((r) => ({ title: r.title, url: r.url })) : undefined,
     };
 
