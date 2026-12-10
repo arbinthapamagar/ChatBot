@@ -497,7 +497,22 @@
     .mode-pill.active {
       background: var(--user-bg);
       color: var(--user-fg);
+      box-shadow: 0 0 0 2px var(--user-bg);
     }
+    .mode-status {
+      max-width: 760px;
+      margin: 0 auto 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+    .mode-status.docs { color: #2563eb; }
+    .mode-status.web  { color: #d97706; }
+    .mode-status.self { color: #16a34a; }
 
     /* sources block under bot answers in web mode */
     .sources {
@@ -592,11 +607,13 @@
       </div>
 
       <div class="composer-wrap">
+        <div class="mode-status docs" id="modeStatus">Sending in: 📄 Docs mode</div>
         <div class="mode-toggle">
           <span>Source:</span>
           <div class="mode-switch" role="tablist" aria-label="Answer source">
             <button class="mode-pill active" data-mode="docs" id="modeDocsBtn" role="tab" aria-selected="true">📄 Docs</button>
             <button class="mode-pill" data-mode="web" id="modeWebBtn" role="tab" aria-selected="false">🌐 Web</button>
+            <button class="mode-pill" data-mode="self" id="modeSelfBtn" role="tab" aria-selected="false">🧠 Self</button>
           </div>
         </div>
         <div class="composer">
@@ -624,8 +641,9 @@
     let currentSessionId = null;
     let isSending = false;
     let allSessions = [];
-    // Mode: "docs" (only docs.txt) or "web" (DuckDuckGo search). Persisted.
-    let mode = localStorage.getItem("ultron-mode") === "web" ? "web" : "docs";
+    // Mode: "docs" (docs.txt), "web" (live web search), "self" (raw Mistral). Persisted.
+    const savedMode = localStorage.getItem("ultron-mode");
+    let mode = savedMode === "self" || savedMode === "web" ? savedMode : "docs";
 
     const HE_RE = /[֐-׿]/;
     const detectLang = (t) => HE_RE.test(t || "") ? "he" : "en";
@@ -660,18 +678,35 @@
     // Mode toggle (Docs / Web) — persisted in localStorage
     // =========================================================
     function applyMode(newMode) {
-      mode = newMode === "web" ? "web" : "docs";
+      mode = newMode === "web" || newMode === "self" ? newMode : "docs";
       localStorage.setItem("ultron-mode", mode);
       $("modeDocsBtn").classList.toggle("active", mode === "docs");
       $("modeDocsBtn").setAttribute("aria-selected", mode === "docs");
       $("modeWebBtn").classList.toggle("active", mode === "web");
       $("modeWebBtn").setAttribute("aria-selected", mode === "web");
-      // update placeholder so users see what they're talking to
+      $("modeSelfBtn").classList.toggle("active", mode === "self");
+      $("modeSelfBtn").setAttribute("aria-selected", mode === "self");
       $("input").placeholder =
-        mode === "web" ? "Search the web…" : "Message Ultron…";
+        mode === "web" ? "Search the web…"
+        : mode === "self" ? "Ask raw Mistral (its own brain)…"
+        : "Message Ultron…";
+
+      const status = $("modeStatus");
+      status.classList.remove("docs", "self", "web");
+      if (mode === "self") {
+        status.textContent = "Sending in: 🧠 Self mode (raw Mistral)";
+        status.classList.add("self");
+      } else if (mode === "web") {
+        status.textContent = "Sending in: 🌐 Web mode (live web search)";
+        status.classList.add("web");
+      } else {
+        status.textContent = "Sending in: 📄 Docs mode (answers from docs.txt)";
+        status.classList.add("docs");
+      }
     }
     $("modeDocsBtn").addEventListener("click", () => applyMode("docs"));
     $("modeWebBtn").addEventListener("click", () => applyMode("web"));
+    $("modeSelfBtn").addEventListener("click", () => applyMode("self"));
     applyMode(mode); // initial paint
 
     // =========================================================
@@ -811,7 +846,10 @@
       // small mode badge so you can tell at a glance which source the bot used
       if (msg.mode) {
         const modeSpan = document.createElement("span");
-        modeSpan.textContent = msg.mode === "web" ? "🌐 web" : "📄 docs";
+        modeSpan.textContent =
+          msg.mode === "web" ? "🌐 web"
+          : msg.mode === "self" ? "🧠 self"
+          : "📄 docs";
         meta.appendChild(modeSpan);
       }
       if (msg.role === "assistant") {
@@ -878,6 +916,7 @@
       autosize();
       renderTyping();
 
+      console.log(`[ultron] sending mode=${mode} q="${trimmed.slice(0, 40)}"`);
       try {
         const res = await fetch("./chat", {
           method: "POST",
@@ -885,7 +924,7 @@
           body: JSON.stringify({
             question: trimmed,
             sessionId: currentSessionId,
-            mode, // "docs" or "web"
+            mode, // "docs" or "self"
           }),
         });
         const data = await res.json();
